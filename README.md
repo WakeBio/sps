@@ -20,8 +20,8 @@ node.subscribe(TemperatureMsg, temp_callback, {"location" : "outside"})
 
 time.sleep(1)
 
-node.publish(TemperatureMsg("inside", 21)
-node.publish(TemperatureMsg("outside", 21)
+node.publish(TemperatureMsg("inside", 21))
+node.publish(TemperatureMsg("outside", 5))
 
 time.sleep(1)
 
