@@ -1,390 +1,331 @@
-import collections
-import copy
-import inspect
-import ipaddress
+import contextlib
+import enum
 import logging
-import os
 import pickle
-import random
+import queue
 import socket
 import struct
 import threading
 import time
 import uuid
-from collections import namedtuple
-from types import SimpleNamespace as MSG
-from types import SimpleNamespace as AddressState
-from types import SimpleNamespace as Connection
-from types import SimpleNamespace as Route
-
-Address = namedtuple("Address", ["mac", "pid"])
 
 class Node:
 
-  def __init__(self, server_ips=[], last_resort_server_ips=[], network_port=None, server=False, scan_subnet=False, subnet_mask="255.255.255.0"):
-    self.logger = logging.getLogger(__name__)
+  def __init__(self, parent_ip=None, parent_port=None, server_port=None, parent_reconnect_timeout_s=2):
+    self._router_queue = queue.Queue()
+    self._callbacks = {}
+    self._local_connection = Connection(self._router_queue, self._send_local_callback)
+    self._connections = [self._local_connection]
+    self._router_thread = threading.Thread(target=self._router_thread_fn, daemon=True)
+    self._parent_connection_monitor = ParentConnectionMonitor(parent_ip, parent_port, parent_reconnect_timeout_s, self._new_connection_callback) if parent_ip and parent_port else None
+    self._server = Server(server_port, self._new_connection_callback) if server_port else None
+    
+    self._local_connection.start()
+    self._router_thread.start()
+    if self._parent_connection_monitor:
+      self._parent_connection_monitor.start()
+    if self._server:
+      self._server.start()
+    
+  def publish(self, msg):
+    fields = msg.sps_encode() if hasattr(msg, "sps_encode") else dict(vars(msg))
+    fields.update(msg.sps_class_filter_fields() if hasattr(msg, "sps_class_filter_fields") else {"type_" : type(msg).__name__})
+    self.publish_raw(fields)
 
-    self.address = Address(mac=uuid.getnode(), pid=os.getpid())
-    self.server_ips = server_ips
-    self.last_resort_server_ips = last_resort_server_ips
-    self.network_port = network_port
-    self.address_expiration_s = 2#10
-
-    # variables locked under state_lock
-    self.addresses = {} # Address -> AddressState(timestamp, expiration_time)
-    self.subscriptions = collections.defaultdict(set) # topic -> set of Addresses
-    self.connections = {} # Address -> Connection(sock, send_lock, last_resort, routes). Route(min_steps, min_connection_addresses)
-    self.callbacks = collections.defaultdict(list) # topic -> list of callbacks
-    self.addresses[self.address] = AddressState(timestamp=time.time(), expiration_time=None)
-    self.state_rlock = threading.RLock()
-
-
-    logging.info(f"self.address = {self.address.mac}-{self.address.pid}")
-
-    self.subscribe("subscriptions", self._subscriptions_callback)
-
-    threading.Thread(target=self._run_address_expiror, kwargs={"period_s":20}, daemon=True).start()
-    if server_ips or last_resort_server_ips:
-      threading.Thread(target=self._run_server_connector, kwargs={"period_s":5}, daemon=True).start()
-    if server:
-      threading.Thread(target=self._run_connection_listener, daemon=True).start()
-    if scan_subnet:
-      threading.Thread(target=self._run_subnet_scanner, kwargs={"subnet_mask":subnet_mask, "period_s":60}, daemon=True).start()
-
-  def publish(self, data, topic=None):
-    if topic is None:
-      if hasattr(data, "__class__"):
-        topic = data.__class__.__name__ # infer topic from object's class
+  def subscribe(self, msg_cls, callback, filter_={}): # callback(msg)
+    filter_ = dict(filter_)
+    filter_.update(msg_cls.sps_class_filter_fields() if hasattr(msg_cls, "sps_class_filter_fields") else {"type_" : msg_cls.__name__})
+    def callback_wrapper(fields, is_loopback):
+      if hasattr(msg_cls, "sps_decode"):
+        msg = msg_cls.sps_decode(fields)
       else:
-        raise TypeError("Argument 'topic' is None and data is not an object from which topic can be infered from class name")
-    self._route_message(MSG(topic=topic, data=pickle.dumps(data), addresses=self.subscriptions[topic]), None)
+        msg = msg_cls.__new__(msg_cls)
+        msg.__dict__.update(fields)
+        msg.__dict__.pop("type_", None)
+      callback(msg)
+    return self.subscribe_raw(filter_, callback_wrapper)
 
-  def subscribe(self, topic, callback):
-    if not isinstance(topic, str):
-      if isinstance(topic, type):
-        topic = topic.__name__ # topic was a class
-      else:
-        raise TypeError("Argument 'topic' must be a string or class.")
-    with self.state_rlock:
-      self.callbacks[topic].append(callback)
-      if self.address not in self.subscriptions[topic]:
-        self.subscriptions[topic].add(self.address)
-        self.addresses[self.address].timestamp = time.time()
-        self._propagate_subscriptions(self.connections.keys())
+  def publish_raw(self, fields):
+    subscription_ids = set()
+    for connection in self._connections:
+      subscription_ids |= connection.subscriptions.match(fields)
+    self._router_queue.put(MetaMsg(self._local_connection, subscription_ids, Action.ROUTE_MSG, fields))
 
-  def unsubscribe(self, topic):
-    if not isinstance(topic, str):
-      if isinstance(topic, type):
-        topic = topic.__name__ # topic was a class
-      else:
-        raise TypeError("Argument 'topic' must be a string or class.")
-    with self.state_rlock:
-      self.callbacks[topic][:] = []
-      if self.address in self.subscriptions[topic]:
-        self.subscriptions[topic].remove(self.address)
-        self.addresses[self.address].timestamp = time.time()
-        self._propagate_subscriptions(self.connections.keys())
+  def subscribe_raw(self, filter_, callback): # callback(fields, is_loopback)
+    subscription_id = uuid.uuid4().bytes
+    self._callbacks[subscription_id] = callback
+    self._router_queue.put(MetaMsg(self._local_connection, None, Action.SUBSCRIBE, {"subscription_id":subscription_id, "filter_":filter_}))
+    return subscription_id
+
+  def unsubscribe(self, subscription_id):
+    self._callbacks.pop(subscription_id, None) # immediately stop receiving messages
+    self._router_queue.put(MetaMsg(self._local_connection, None, Action.UNSUBSCRIBE, {"subscription_id":subscription_id}))
+
+  def stop(self):
+    self._router_queue.shutdown(immediate=True)
 
   def join(self):
-    assert threading.current_thread() == threading.main_thread(), "Error: Join from non-main thread. Only join from the main thread."
+    self._router_thread.join()
+    for connection in self._connections:
+      connection.join()
+    if self._parent_connection_monitor:
+      self._parent_connection_monitor.join()
+    if self._server:
+      self._server.join()
+
+  # thread functions
+
+  def _router_thread_fn(self):
     try:
-      [thread.join() for thread in threading.enumerate() if thread is not threading.current_thread()]
-    except KeyboardInterrupt:
-      pass # could shutdown all threads with a shutdown_event.set() followed by another "self.join()", then re-raise the KeyboardInterrupt for the client
+      while True:
+        mm = self._router_queue.get()
+        match mm.action:
+          case Action.SUBSCRIBE:
+            self._subscribe_helper(mm)
+          case Action.UNSUBSCRIBE:
+            self._unsubscribe_helper(mm)
+          case Action.ADD_CONNECTION:
+            self._add_connection_helper(mm)
+          case Action.REMOVE_CONNECTION:
+            self._remove_connection_helper(mm)
+          case Action.ROUTE_MSG:
+            self._route_msg_helper(mm)
+    except queue.ShutDown:
+      self._shutdown()
 
-  ## callbacks ##
+  # router helpers
 
-  """Update subscription state and rebroadcast if necessary"""
-  def _subscriptions_callback(self, data):
-    logging.debug("_subscriptions_callback: here")
-    (sender_address, addresses, subscriptions, routes) = data
+  def _subscribe_helper(self, mm):
+    mm.src_connection.subscriptions.add(mm.fields["subscription_id"], mm.fields["filter_"])
+    connections = [connection for connection in self._connections if connection not in (mm.src_connection, self._local_connection)]
+    for connection in connections:
+      connection.send(mm)
 
-    # below identifies if there is updated information to be sent to the sender (update_sender)
-    # and or forwarded to the other connections (state_updated)
-    update_sender = False # send an updated subscriptions message back to sender
-    state_updated = False # send an updated subscriptions message to all other connections
+  def _unsubscribe_helper(self, mm):
+    mm.src_connection.subscriptions.remove(mm.fields["subscription_id"])
+    connections = [connection for connection in self._connections if connection not in (mm.src_connection, self._local_connection)]
+    for connection in connections:
+      connection.send(mm)
 
-    with self.state_rlock:
-      # check for a change in distance to any address
-      if routes != self.connections[sender_address].routes:
-        curr_routes = self._get_routes()
-        self.connections[sender_address].routes = routes
-        new_routes = self._get_routes()
-        if curr_routes != new_routes:
-          logging.debug(f"_subscriptions_callback: change in distance, {new_routes}")
-          update_sender = True
-          state_updated = True
+  def _add_connection_helper(self, mm):
+    new_connection = mm.fields["connection"]
+    self._connections.append(new_connection)
+    new_connection.start()
+    for connection in self._connections: # tell new connection of all subscriptions
+      if connection != new_connection:
+        for subscription_id, filter_ in connection.subscriptions.snapshot().items():
+          new_connection.send(MetaMsg(None, None, Action.SUBSCRIBE, {"subscription_id":subscription_id, "filter_":filter_}))
+
+  def _remove_connection_helper(self, mm):
+    old_connection = mm.fields["connection"]
+    self._connections.remove(old_connection) # connection is already stopped
+    for subscription_id in old_connection.subscriptions.snapshot():
+      unsubscribe_mm = MetaMsg(None, None, Action.UNSUBSCRIBE, {"subscription_id":subscription_id})
+      for connection in self._connections: # tell connections about unsubscriptions
+        if connection != self._local_connection:
+          connection.send(unsubscribe_mm)
+
+  def _route_msg_helper(self, mm):
+    for connection in self._connections:
+      subscription_ids = connection.subscriptions.intersect(mm.subscription_ids)
+      if subscription_ids:
+        connection.send(MetaMsg(mm.src_connection, subscription_ids, mm.action, mm.fields))
     
-      # check for a change in addresses
-      if addresses != self.addresses:
-        # update addresses
-        for address in (set(addresses.keys()) | set(self.addresses.keys())):
-          if address in addresses and address in self.addresses and addresses[address] == self.addresses[address]:
-            continue
+  def _shutdown(self):
+    for connection in self._connections:
+      connection.stop()
+    if self._parent_connection_monitor:
+      self._parent_connection_monitor.stop()
+    if self._server:
+      self._server.stop()
+    
+  # connection helpers
+    
+  def _new_connection_callback(self, sock):
+    connection = Connection(self._router_queue, self._send_remote_callback, self._recv_remote_callback, sock)
+    with contextlib.suppress(queue.ShutDown):
+      self._router_queue.put(MetaMsg(None, None, Action.ADD_CONNECTION, {"connection" : connection}))
+      return connection.stopped
 
-          # address is new, or address.timestamp is newer, or timestamp is same and expiration added
-          if ((address not in self.addresses) or
-              ((address in self.addresses and address in addresses) and
-               (addresses[address].timestamp > self.addresses[address].timestamp or
-                (addresses[address].timestamp == self.addresses[address].timestamp and
-                 addresses[address].expiration_time != None and
-                 (self.addresses[address].expiration_time == None or addresses[address].expiration_time < self.addresses[address].expiration_time))))):
-            self.addresses[address] = addresses[address]
-            for topic in (set(self.subscriptions.keys()) | set(subscriptions.keys())):
-              if address in self.subscriptions[topic] and address not in subscriptions[topic]:
-                self.subscriptions[topic].remove(address)
-              if address in subscriptions[topic] and address not in self.subscriptions[topic]:
-                self.subscriptions[topic].add(address)
-            state_updated = True # for this address, the sender had more current data
-            logging.debug(f"_subscriptions_callback: sender ({sender_address}) has more accurate info about {address}")
-          else:
-            update_sender = True # for this address, this node has more current data
-            logging.debug(f"_subscriptions_callback: I ({self.address}) have more accurate info about {address} than sender ({sender_address})")
+  def _send_local_callback(self, mm, sock):
+    is_loopback = mm.src_connection == self._local_connection
+    for subscription_id in mm.subscription_ids:
+      callback = self._callbacks.get(subscription_id)
+      if callback:
+        try: 
+          callback(mm.fields, is_loopback)
+        except Exception:
+          logging.exception("SPS callback failed: %r", callback)
 
-      # clear this node's expiration if set
-      if self.addresses[self.address].expiration_time != None:
-        self.addresses[self.address].expiration_time = None
-        self.addresses[self.address].timestamp = time.time()
-        state_updated = True
-        update_sender = True
-        logging.debug("_subscriptions_callback: clear this node's expiration in addresses")
+  def _send_remote_callback(self, mm, sock):
+    subscription_ids, action, fields = mm.subscription_ids, mm.action, mm.fields
+    data = pickle.dumps((subscription_ids, action, fields))
+    sock.sendall(struct.pack("!I", len(data)))
+    sock.sendall(data)
 
-    # update sender
-    if update_sender:
-      self._propagate_subscriptions([sender_address])
+  def _recv_remote_callback(self, mm):
+    self._router_queue.put(mm)
 
-    # update other connections
-    if state_updated:
-      self._propagate_subscriptions(list(set(self.connections.keys())-{sender_address}))
 
-    if not update_sender and not state_updated:
-      logging.debug("_subscriptions_callback: nothing new")
+class Action(enum.Enum):
+  SUBSCRIBE = enum.auto()
+  UNSUBSCRIBE = enum.auto()
+  ADD_CONNECTION = enum.auto()
+  REMOVE_CONNECTION = enum.auto()
+  ROUTE_MSG = enum.auto()
+
+class MetaMsg:
+  def __init__(self, src_connection, subscription_ids, action, fields):
+    self.src_connection = src_connection
+    self.subscription_ids = subscription_ids
+    self.action = action
+    self.fields = fields
+    
+class Connection:
+  def __init__(self, router_queue, output_callback, input_callback=None, sock=None):
+    self.subscriptions = SubscriptionMap()
+    self._stop_once_lock = threading.Lock()
+    self._router_queue = router_queue
+    self._sock = sock
+    self._output_queue = queue.Queue()
+    self._output_thread = threading.Thread(target=self._output_fn, args=(output_callback,), daemon=True)
+    self._input_thread = threading.Thread(target=self._input_fn, args=(input_callback,), daemon=True) if input_callback else None
+
+  def start(self):
+    self._output_thread.start()
+    if self._input_thread:
+      self._input_thread.start()
       
-  ## thread functions ##
+  def send(self, mm):
+    with contextlib.suppress(queue.ShutDown):
+      self._output_queue.put(mm)
 
-  """Periodically remove addresses and subscriptions if address has expired"""
-  def _run_address_expiror(self, period_s):
-    while True:
-      logging.debug("RUNNING EXPIROR")
-      logging.debug(self.addresses)
-      now = time.time()
-      with self.state_rlock:
-        for address, address_state in list(self.addresses.items()):
-          if address_state.expiration_time is not None and now > address_state.expiration_time:
-            logging.debug(f"address {address} expired")
-            del self.addresses[address]
-            for topic in self.subscriptions.keys():
-              if address in self.subscriptions[topic]:
-                self.subscriptions[topic].remove(address)
-      time.sleep(period_s)
+  def stop(self):
+    if self._stop_once_lock.acquire(blocking=False):
+      if self._sock:
+        with contextlib.suppress(OSError):
+          self._sock.shutdown(socket.SHUT_RDWR) # stop
+      self._output_queue.shutdown(immediate=True) # raise queue.ShutDown on next put/get 3.13+
+      with contextlib.suppress(queue.ShutDown):
+        self._router_queue.put(MetaMsg(self, None, Action.REMOVE_CONNECTION, {"connection":self})) # notify router of stopping
 
-  """Periodically connect to any supplied ips if connection was lost"""
-  def _run_server_connector(self, period_s):
-    while True:
-      connection_ips = [connection.connection_ip for connection in self.connections.copy().values()]
-      for server_ip in set(self.server_ips) | set(self.last_resort_server_ips):
-        if server_ip not in connection_ips:
-          threading.Thread(target=self._run_connection, kwargs={"server_ip":server_ip}, daemon=True).start()
-      time.sleep(period_s)
+  def stopped(self):
+    return self._stop_once_lock.locked()
 
-  """Listen on port and spawn _run_connection on connections"""
-  def _run_connection_listener(self):
-    server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server_socket.bind(("0.0.0.0", self.network_port))
-    server_socket.listen()
-    while True:
-      client_socket, _ = server_socket.accept()
-      threading.Thread(target=self._run_connection, kwargs={"sock":client_socket}, daemon=True).start()
+  def join(self):
+    self._output_thread.join()
+    if self._input_thread:
+      self._input_thread.join()
 
-  """Initiate and process all read messages from a connection"""
-  def _run_connection(self, server_ip=None, sock=None):
-    logging.debug("running connection")
-    if server_ip:
-      sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-      try:
-        sock.connect((server_ip, self.network_port))
-      except socket.error as e:
-        return
-      
-    send_lock = threading.Lock()
-
-    # get connection_ip
+  def _output_fn(self, callback):
     try:
-      connection_ip = sock.getpeername()[0]
-    except OSError:
-      return # socket closed
-    
-    # send an intro message ("data" is not pickled first here here)
-    success = self._send_msg(MSG(topic="intro", data=(self.address), addresses=["you"]), sock, send_lock)
-    if not success:
-      return # socket closed
-
-    # read intro message
-    msg = self._read_msg(sock)
-    if not msg:
-      return # socket closed
-    assert msg.topic == "intro"
-
-    # add connection
-    connection_address = msg.data
-    if connection_address in self.connections:
-      sock.close()
-      return # these nodes are already connected
-    last_resort = (connection_ip in self.last_resort_server_ips)
-    with self.state_rlock:
-      self.connections[connection_address] = Connection(sock=sock, send_lock=send_lock, last_resort=last_resort, connection_ip=connection_ip, routes={})
-
-    # send subscriptions
-    self._propagate_subscriptions([connection_address])
-
-    # read messages
-    while True:
-      msg = self._read_msg(sock)
-      if not msg: # connection closed
-        self._close_connection(connection_address)
-        break
-      self._route_message(msg, transmitter_address=connection_address)
-
-  """Periodically scan subnet trying to connect to servers"""
-  def _run_subnet_scanner(self, subnet_mask, period_s):
-    while True:
-      # get this device's ip
-      with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.connect(("8.8.8.8", 1)) # UDP so no actual connection to this dummy ip+port
-        this_ip, _ = sock.getsockname()
-
-      # get server ips to try
-      network = ipaddress.IPv4Network((this_ip, subnet_mask), strict=False)
-      connection_ips = [connection.connection_ip for connection in self.connections.values()]
-      server_ips = [str(ip) for ip in network.hosts() if ip != this_ip and ip not in self.server_ips+self.last_resort_server_ips+connection_ips]
-
-      # spawn _run_connection's to attempt connection
-      for server_ip in server_ips:
-        threading.Thread(target=self._run_connection, kwargs={"server_ip":server_ip}, daemon=True).start()
-
-      time.sleep(period_s)
-
-  ## helpers ##
-
-  """Route messages to the appropriate callbacks and connections"""
-  def _route_message(self, msg, transmitter_address):
-    msg.addresses = copy.copy(msg.addresses)
-    
-    # handle the special case in which msg.addresses = "you"
-    if msg.addresses == "you":
-      for callback in self.callbacks[msg.topic].copy():
-        callback(pickle.loads(msg.data))
-      return
-
-    # deliver to this node
-    if self.address in msg.addresses:
-      for callback in self.callbacks[msg.topic].copy():
-        callback(pickle.loads(msg.data))
-      msg.addresses.remove(self.address)
-
-    # aggregate remaining addresses by best connection for delivery
-    routes = self._get_routes()
-    send_to_connection = collections.defaultdict(list) # connection_address -> [dst_address,]
-    for address in msg.addresses.copy():
-      if address in routes:
-        send_to_connection[random.sample(routes[address].min_connection_addresses, 1)[0]].append(address)
-        msg.addresses.remove(address)
-
-    # send out to the appropriate connection
-    for connection_address, dst_addresses in send_to_connection.items():
-      new_msg = copy.copy(msg)
-      new_msg.addresses = dst_addresses
-      success = self._send_msg(new_msg, self.connections[connection_address].sock, self.connections[connection_address].send_lock)
-      if not success:
-        self._close_connection(connection_address)
-
-    # log remaining msg.addresses as failed deliveries
-    if len(msg.addresses) > 0:
-      self.logger.debug(f"No route found for msg {msg.topic} to subscribers {list(str(address.mac)+'-'+str(address.pid) for address in msg.addresses)}.")
+      while True:
+        callback(self._output_queue.get(), self._sock)
+    except (queue.ShutDown, OSError):
+      self.stop()
       
-  def _get_routes(self):
-    routes = {} # address -> route. Route(min_steps, min_connection_addresses = [Address, ])
-    for address in self.addresses.copy():
-      if address == self.address:
-        routes[address] = Route(min_steps=0, min_connection_addresses=[self.address])
-      else:
-        for connection_address, connection in self.connections.copy().items():
-          if (address in connection.routes and any(address != self.address for address in connection.routes[address].min_connection_addresses)):
-            connection_steps = connection.routes[address].min_steps + (100 if connection.last_resort else 0)
-            if address not in routes or connection_steps+1 < routes[address].min_steps:
-              routes[address] = Route(min_steps=connection_steps+1, min_connection_addresses=[connection_address])
-            elif connection_steps+1 == routes[address].min_steps:
-              routes[address].min_connection_addresses.append(connection_address)
-    return routes
-
-  def _propagate_subscriptions(self, connection_addresses):
-    routes = self._get_routes()
-    # crash on the next line, "Runtime error: dictionary changed size during iteration". seems to be pointing at picke.dumps
-    msg = MSG(topic="subscriptions", data=pickle.dumps((self.address, self.addresses, self.subscriptions, routes)), addresses="you")
-    for address in list(connection_addresses).copy():
-      logging.info(f"_propagate_subscriptions: propagate to {address}")
-      success = self._send_msg(msg, self.connections[address].sock, self.connections[address].send_lock)
-      if not success:
-        self._close_connection(address)
-
-  def _close_connection(self, connection_address):
-    logging.debug("CLOSING CONNECTION")
-    with self.state_rlock:
-      if connection_address in self.connections:
-        logging.debug("removing connection")
-
-        # remove this connection
-        logging.debug(f"_run_connection(): connection_lost, deleting from connections: {connection_address}")
-        del self.connections[connection_address]
-
-        # set expiration for all addresses only reachable via this connection
-        expiration_time = time.time()+self.address_expiration_s
-        routes = self._get_routes() # address -> route
-        for address in self.addresses:
-          if address not in routes:
-            self.addresses[address].expiration_time = expiration_time
-
-        # propagate the updated expiration(s)
-        self._propagate_subscriptions(self.connections.keys())
-        
-      else:
-        logging.debug("connection already removed")
-
-  def _send_msg(self, msg, sock, send_lock):
-    data = pickle.dumps(msg)
-    length = struct.pack("!I", len(data)) # 4-byte unsigned int, network byte order
+  def _input_fn(self, callback):
     try:
-      with send_lock:
-        sock.sendall(length+data)
-    except Exception:
-      return False
-    return True
-
-  def _read_msg(self, sock):
-    # read length
-    raw_length = self._readall(sock, 4)
-    if not raw_length:
-      return None # socket is closed
-    length, = struct.unpack("!I", raw_length)
-
-    # read message
-    data = self._readall(sock, length)
-    if not data:
-      return None # socket is closed
-    msg = pickle.loads(data)
-
-    return msg
-
-  def _readall(self, sock, n_bytes):
-    data = b""
-    while len(data) < n_bytes:
-      try:
-        packet = sock.recv(n_bytes - len(data))
-      except socket.error as e:
-        return None # socket closed
-      if not packet:
-        return None # socket closed
-      data += packet
-    return data
+      def recv_all(sock, size):
+        data = sock.recv(size, socket.MSG_WAITALL)
+        if len(data) != size:
+          raise ConnectionError("Socket disconnected")
+        return data
+      while True:
+        size = struct.unpack("!I", recv_all(self._sock, 4))[0]
+        (subscription_ids, action, fields) = pickle.loads(recv_all(self._sock, size))
+        self._router_queue.put(MetaMsg(self, subscription_ids, action, fields))
+    except (queue.ShutDown, OSError):
+      self.stop()
   
+class SubscriptionMap:
+  def __init__(self):
+    self._lock = threading.Lock()
+    self._by_id = {} # a map of subscription_id -> filter
+
+  def add(self, subscription_id, filter_):
+    with self._lock:
+      self._by_id[subscription_id] = dict(filter_)
+
+  def remove(self, subscription_id):
+    with self._lock:
+      self._by_id.pop(subscription_id, None)
+
+  def match(self, fields):
+    # NOTE: this can be sped up with _by_ids[_type], or more by adding _by_field_names[_type][(field1,field2,etc)],
+    #       and then iterating over all {values:subscription_ids} for matches
+    with self._lock:
+      start = time.perf_counter()
+      items = fields.items()
+      subscription_ids = {subscription_id for subscription_id, _filter in self._by_id.items() if _filter.items() <= items}
+      elapsed = time.perf_counter() - start
+      if elapsed > 0.0001: # 100us
+        logging.warning(f"matching {len(self._by_id)} took {elapsed*1000:.2f} ms")
+      return subscription_ids
+
+  def intersect(self, subscription_ids):
+    with self._lock:
+      return self._by_id.keys() & subscription_ids
+
+  def snapshot(self):
+    with self._lock:
+      return {subscription_id : dict(filter_) for subscription_id, filter_ in self._by_id.items()}
+
+
+class ParentConnectionMonitor:
+  def __init__(self, parent_ip, parent_port, timeout_s, new_connection_callback):
+    self._stopping = threading.Event()
+    self._thread = threading.Thread(target=self._run, args=(parent_ip, parent_port, timeout_s, new_connection_callback), daemon=True)
+
+  def _run(self, parent_ip, parent_port, timeout_s, new_connection_callback):
+    disconnected_fn = None
+    while not self._stopping.is_set():
+      while not self._stopping.is_set() and disconnected_fn and not disconnected_fn(): # confirm parent is still there every 2 seconds
+        self._stopping.wait(1.0)
+      while not self._stopping.is_set(): # attempt connection every timeout_s seconds
+        try:
+          sock = socket.create_connection((parent_ip, parent_port), timeout=0.25)
+        except (TimeoutError, ConnectionRefusedError):
+          self._stopping.wait(timeout_s)
+          continue
+        sock.setblocking(True)
+        disconnected_fn = new_connection_callback(sock)
+        break
+    
+  def start(self):
+    self._thread.start()
+    
+  def stop(self):
+    self._stopping.set()
+
+  def join(self):
+    if self._thread.ident: # thread was started
+      self._thread.join()
+
+
+class Server:
+  def __init__(self, server_port, new_connection_callback):
+    self._stopping = threading.Event()
+    self._thread = threading.Thread(target=self._run, args=(server_port, new_connection_callback), daemon=True)
+
+  def _run(self, port, callback):
+    server_sock = socket.create_server(("", port))
+    server_sock.settimeout(0.2)
+    with server_sock:
+      while not self._stopping.is_set():
+        try:
+          sock, addr = server_sock.accept()
+        except TimeoutError:
+          continue
+        sock.setblocking(True)
+        callback(sock)
+    
+  def start(self):
+    self._thread.start()
+    
+  def stop(self):
+    self._stopping.set()
+
+  def join(self):
+    if self._thread.ident: # thread was started
+      self._thread.join()
