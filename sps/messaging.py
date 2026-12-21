@@ -46,10 +46,7 @@ class Node:
     return self.subscribe_raw(filter_, callback_wrapper)
 
   def publish_raw(self, fields):
-    subscription_ids = set()
-    for connection in self._connections:
-      subscription_ids |= connection.subscriptions.match(fields)
-    self._router_queue.put(MetaMsg(self._local_connection, subscription_ids, Action.ROUTE_MSG, fields))
+    self._router_queue.put(MetaMsg(self._local_connection, None, Action.PUBLISH, fields))
 
   def subscribe_raw(self, filter_, callback): # callback(fields, is_loopback)
     subscription_id = uuid.uuid4().bytes
@@ -80,6 +77,8 @@ class Node:
       while True:
         mm = self._router_queue.get()
         match mm.action:
+          case Action.PUBLISH:
+            self._publish_helper(mm)
           case Action.SUBSCRIBE:
             self._subscribe_helper(mm)
           case Action.UNSUBSCRIBE:
@@ -88,13 +87,20 @@ class Node:
             self._add_connection_helper(mm)
           case Action.REMOVE_CONNECTION:
             self._remove_connection_helper(mm)
-          case Action.ROUTE_MSG:
+          case Action.ROUTE:
             self._route_msg_helper(mm)
     except queue.ShutDown:
       self._shutdown()
 
   # router helpers
 
+  def _publish_helper(self, mm):
+    mm.subscription_ids = set()
+    for connection in self._connections:
+      mm.subscription_ids |= connection.subscriptions.match(mm.fields)
+    mm.action = Action.ROUTE
+    self._route_msg_helper(mm)
+    
   def _subscribe_helper(self, mm):
     mm.src_connection.subscriptions.add(mm.fields["subscription_id"], mm.fields["filter_"])
     connections = [connection for connection in self._connections if connection not in (mm.src_connection, self._local_connection)]
@@ -168,11 +174,12 @@ class Node:
 
 
 class Action(enum.Enum):
+  PUBLISH = enum.auto()
   SUBSCRIBE = enum.auto()
   UNSUBSCRIBE = enum.auto()
   ADD_CONNECTION = enum.auto()
   REMOVE_CONNECTION = enum.auto()
-  ROUTE_MSG = enum.auto()
+  ROUTE = enum.auto()
 
 class MetaMsg:
   def __init__(self, src_connection, subscription_ids, action, fields):

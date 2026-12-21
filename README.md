@@ -18,8 +18,6 @@ def temp_callback(msg):
 node = Node()
 node.subscribe(TemperatureMsg, temp_callback, {"location" : "outside"})
 
-time.sleep(1)
-
 node.publish(TemperatureMsg("inside", 21))
 node.publish(TemperatureMsg("outside", 5))
 
